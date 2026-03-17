@@ -23,6 +23,8 @@ uv run python scripts/find_optimal_sma.py --data ../data/btc.parquet
 uv run python scripts/optimize_rsi.py --data ../data/btc.parquet --output strategies/rsi_from_python.toml
 uv run python scripts/train_ml_classifier.py --data ../data/btc.parquet --output models/ml_linear.toml
 uv run python scripts/walk_forward_sma.py --data ../data/btc.parquet --summary-csv summaries/sma_walk_forward.csv
+uv run python scripts/pvi_factor_study.py --data ../data/sol.parquet --summary-output summaries/pvi_ic.csv
+uv run python scripts/walk_forward_pvi.py --data ../data/sol.parquet --summary-csv summaries/pvi_walk_forward.csv
 ```
 
 Store generated strategy configs under `strategies/` (see `sma_cross.toml`, `rsi_reversion.toml`, etc.) and drop ML artifacts under `models/`. The Rust CLI consumes these files directly via `--strategy-config` (and the referenced `model_path`).
