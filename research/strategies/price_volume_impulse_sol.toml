@@ -1,0 +1,13 @@
+strategy_name = "PriceVolumeImpulseTrend"
+
+[params]
+symbol = "SOLUSDT"
+return_period = 48
+volume_period = 48
+min_samples = 64
+volume_z_threshold = 1.0
+return_z_entry = 1.0
+return_z_exit = 0.25
+atr_period = 14
+stop_loss_atr_multiplier = 2.0
+

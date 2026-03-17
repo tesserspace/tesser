@@ -10,11 +10,15 @@ pub mod ichimoku;
 pub mod macd;
 pub mod rsi;
 pub mod sma;
+pub mod price_volume_impulse;
+pub mod zscore;
 
 pub use atr::Atr;
 pub use bollinger::{BollingerBands, BollingerBandsOutput};
 pub use ema::Ema;
 pub use ichimoku::{Ichimoku, IchimokuOutput};
 pub use macd::{Macd, MacdOutput};
+pub use price_volume_impulse::{PriceVolumeImpulse, PriceVolumeImpulseOutput};
 pub use rsi::Rsi;
 pub use sma::Sma;
+pub use zscore::RollingZScore;

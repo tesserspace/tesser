@@ -33,6 +33,8 @@ for price in [101.5, 102.0, 101.2, 103.3, 104.8] {
 - `Ema` – Wilder-style exponential moving average with constant-time updates.
 - `Rsi` – Relative Strength Index that mirrors the default TradingView behaviour.
 - `BollingerBands` – SMA + population standard deviation with configurable multipliers.
+- `RollingZScore` – Rolling Z-score over a fixed window.
+- `PriceVolumeImpulse` – Volume-confirmed momentum factor from candle returns + volume.
 
 New indicators should live in the `src/indicators` module directory, implement the shared `Indicator` trait, and include exhaustive tests.
 

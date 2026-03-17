@@ -4,7 +4,7 @@ Reference implementations of the `Strategy` trait plus shared strategy utilities
 
 ## Overview
 - Defines the `Strategy` trait and `StrategyContext`, which delivers recent candles/ticks/order books and positions.
-- Ships several built-in strategies (`SmaCross`, `RsiReversion`, `BollingerBreakout`, `MlClassifier`, etc.) for testing and demos.
+- Ships several built-in strategies (`SmaCross`, `RsiReversion`, `BollingerBreakout`, `PriceVolumeImpulseTrend`, `MlClassifier`, etc.) for testing and demos.
 - Includes helpers for indicator calculations and signal emission.
 
 ## Adding a Strategy

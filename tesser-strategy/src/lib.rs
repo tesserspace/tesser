@@ -25,7 +25,7 @@ use tesser_core::{
 };
 use tesser_cortex::{CortexConfig, CortexDevice, CortexEngine, FeatureBuffer};
 use tesser_indicators::{
-    indicators::{Atr, BollingerBands, Ichimoku, IchimokuOutput, Macd, Rsi, Sma},
+    indicators::{Atr, BollingerBands, Ichimoku, IchimokuOutput, Macd, PriceVolumeImpulse, Rsi, Sma},
     Indicator,
 };
 use tesser_markets::MarketRegistry;
@@ -866,6 +866,243 @@ impl Strategy for BollingerBreakout {
 }
 
 register_strategy!(BollingerBreakout, "BollingerBreakout");
+
+/// Volume-confirmed momentum strategy based on the `PriceVolumeImpulse` factor.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PriceVolumeImpulseTrendConfig {
+    pub symbol: Symbol,
+    pub return_period: usize,
+    pub volume_period: usize,
+    pub min_samples: usize,
+    pub volume_z_threshold: Decimal,
+    pub return_z_entry: Decimal,
+    pub return_z_exit: Decimal,
+    pub atr_period: Option<usize>,
+    pub stop_loss_atr_multiplier: Option<Decimal>,
+}
+
+impl Default for PriceVolumeImpulseTrendConfig {
+    fn default() -> Self {
+        Self {
+            symbol: "SOLUSDT".into(),
+            return_period: 48,
+            volume_period: 48,
+            min_samples: 64,
+            volume_z_threshold: Decimal::ONE,
+            return_z_entry: Decimal::ONE,
+            return_z_exit: Decimal::new(25, 2), // 0.25
+            atr_period: Some(14),
+            stop_loss_atr_multiplier: Some(Decimal::from(2)),
+        }
+    }
+}
+
+pub struct PriceVolumeImpulseTrend {
+    cfg: PriceVolumeImpulseTrendConfig,
+    signals: Vec<Signal>,
+    factor: PriceVolumeImpulse,
+    atr: Option<Atr>,
+    last_atr: Option<Decimal>,
+    synthetic_side: Option<tesser_core::Side>,
+    samples: usize,
+}
+
+impl Default for PriceVolumeImpulseTrend {
+    fn default() -> Self {
+        Self::new(PriceVolumeImpulseTrendConfig::default())
+    }
+}
+
+impl PriceVolumeImpulseTrend {
+    pub fn new(cfg: PriceVolumeImpulseTrendConfig) -> Self {
+        let factor = PriceVolumeImpulse::new(cfg.return_period, cfg.volume_period)
+            .expect("valid factor windows");
+        let atr = cfg
+            .atr_period
+            .filter(|period| *period > 0)
+            .map(|period| Atr::new(period).expect("valid ATR period"));
+        Self {
+            cfg,
+            signals: Vec::new(),
+            factor,
+            atr,
+            last_atr: None,
+            synthetic_side: None,
+            samples: 0,
+        }
+    }
+
+    fn rebuild_indicators(&mut self) -> StrategyResult<()> {
+        if self.cfg.return_period == 0 {
+            return Err(StrategyError::InvalidConfig(
+                "return_period must be greater than zero".into(),
+            ));
+        }
+        if self.cfg.volume_period == 0 {
+            return Err(StrategyError::InvalidConfig(
+                "volume_period must be greater than zero".into(),
+            ));
+        }
+        self.factor = PriceVolumeImpulse::new(self.cfg.return_period, self.cfg.volume_period)
+            .map_err(|err| StrategyError::InvalidConfig(err.to_string()))?;
+        self.atr = self
+            .cfg
+            .atr_period
+            .filter(|period| *period > 0)
+            .map(|period| {
+                Atr::new(period).map_err(|err| StrategyError::InvalidConfig(err.to_string()))
+            })
+            .transpose()?;
+        self.last_atr = None;
+        self.synthetic_side = None;
+        self.samples = 0;
+        Ok(())
+    }
+
+    fn current_side(&self, ctx: &StrategyContext) -> Option<tesser_core::Side> {
+        ctx.position(self.cfg.symbol)
+            .and_then(|position| position.side)
+            .or(self.synthetic_side)
+    }
+
+    fn maybe_stop_loss(&self, candle: &Candle, direction: SignalKind) -> Option<Decimal> {
+        let atr = self.last_atr?;
+        let mult = self.stop_loss_multiplier()?;
+        let offset = atr * mult;
+        match direction {
+            SignalKind::EnterLong => Some((candle.close - offset).max(Decimal::ZERO)),
+            SignalKind::EnterShort => Some(candle.close + offset),
+            _ => None,
+        }
+    }
+
+    fn stop_loss_multiplier(&self) -> Option<Decimal> {
+        self.cfg
+            .stop_loss_atr_multiplier
+            .map(|value| value.max(Decimal::ZERO))
+            .filter(|value| !value.is_zero())
+    }
+}
+
+#[async_trait]
+impl Strategy for PriceVolumeImpulseTrend {
+    fn name(&self) -> &str {
+        "price-volume-impulse-trend"
+    }
+
+    fn symbol(&self) -> Symbol {
+        self.cfg.symbol
+    }
+
+    fn configure(&mut self, params: toml::Value) -> StrategyResult<()> {
+        let cfg: PriceVolumeImpulseTrendConfig = params.try_into().map_err(|err: toml::de::Error| {
+            StrategyError::InvalidConfig(format!(
+                "failed to parse PriceVolumeImpulseTrend config: {err}"
+            ))
+        })?;
+        self.cfg = cfg;
+        self.rebuild_indicators()
+    }
+
+    async fn on_tick(&mut self, _ctx: &StrategyContext, _tick: &Tick) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    async fn on_candle(&mut self, ctx: &StrategyContext, candle: &Candle) -> StrategyResult<()> {
+        if candle.symbol != self.cfg.symbol {
+            return Ok(());
+        }
+
+        if let Some(atr) = self.atr.as_mut().and_then(|atr| atr.next(candle.clone())) {
+            self.last_atr = Some(atr.max(Decimal::ZERO));
+        }
+
+        self.samples += 1;
+        if self.samples < self.cfg.min_samples {
+            let _ = self.factor.next(candle.clone());
+            return Ok(());
+        }
+
+        let Some(factor) = self.factor.next(candle.clone()) else {
+            return Ok(());
+        };
+
+        let side = self.current_side(ctx);
+        let vol_ok = factor.z_volume >= self.cfg.volume_z_threshold;
+
+        if !vol_ok {
+            match side {
+                Some(tesser_core::Side::Buy) => {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::ExitLong, 0.55));
+                    self.synthetic_side = None;
+                }
+                Some(tesser_core::Side::Sell) => {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::ExitShort, 0.55));
+                    self.synthetic_side = None;
+                }
+                None => {}
+            }
+            return Ok(());
+        }
+
+        match side {
+            None => {
+                if factor.z_return >= self.cfg.return_z_entry {
+                    let mut signal = Signal::new(self.cfg.symbol, SignalKind::EnterLong, 0.75);
+                    signal.stop_loss = self.maybe_stop_loss(candle, SignalKind::EnterLong);
+                    self.signals.push(signal);
+                    self.synthetic_side = Some(tesser_core::Side::Buy);
+                } else if factor.z_return <= -self.cfg.return_z_entry {
+                    let mut signal = Signal::new(self.cfg.symbol, SignalKind::EnterShort, 0.75);
+                    signal.stop_loss = self.maybe_stop_loss(candle, SignalKind::EnterShort);
+                    self.signals.push(signal);
+                    self.synthetic_side = Some(tesser_core::Side::Sell);
+                }
+            }
+            Some(tesser_core::Side::Buy) => {
+                if factor.z_return <= -self.cfg.return_z_exit {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::ExitLong, 0.65));
+                    self.synthetic_side = None;
+                }
+            }
+            Some(tesser_core::Side::Sell) => {
+                if factor.z_return >= self.cfg.return_z_exit {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::ExitShort, 0.65));
+                    self.synthetic_side = None;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn on_order_book(
+        &mut self,
+        _ctx: &StrategyContext,
+        _book: &OrderBook,
+    ) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    async fn on_fill(&mut self, _ctx: &StrategyContext, _fill: &Fill) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    fn drain_signals(&mut self) -> Vec<Signal> {
+        std::mem::take(&mut self.signals)
+    }
+}
+
+register_strategy!(
+    PriceVolumeImpulseTrend,
+    "PriceVolumeImpulseTrend",
+    aliases = ["PVI"]
+);
 
 // -------------------------------------------------------------------------------------------------
 // Modern Strategies
