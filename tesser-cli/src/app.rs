@@ -11,7 +11,7 @@ use crate::tui;
 use crate::PublicChannel;
 use arrow::util::pretty::print_batches;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
@@ -1603,6 +1603,11 @@ impl BacktestBatchArgs {
         if self.data_paths.is_empty() {
             return Err(anyhow!("provide at least one --data path for batch mode"));
         }
+        let expanded_configs = expand_config_paths(&self.config_paths)
+            .context("failed to expand --config inputs (files / directories / globs)")?;
+        if expanded_configs.is_empty() {
+            return Err(anyhow!("no strategy configs found from --config inputs"));
+        }
         let markets_path = self
             .markets_file
             .clone()
@@ -1627,7 +1632,7 @@ impl BacktestBatchArgs {
         let reporting_currency = AssetId::from(config.backtest.reporting_currency.as_str());
         let initial_balances = clone_initial_balances(&config.backtest);
         ensure_parquet_inputs(&self.data_paths)?;
-        for config_path in &self.config_paths {
+        for config_path in &expanded_configs {
             let contents = std::fs::read_to_string(config_path).with_context(|| {
                 format!("failed to read strategy config {}", config_path.display())
             })?;
@@ -1678,6 +1683,11 @@ impl BacktestBatchArgs {
                 signals: 0, // Legacy field, can be removed or calculated from report
                 orders: 0,  // Legacy field, can be removed or calculated from report
                 dropped_orders: 0, // Legacy field, can be removed or calculated from report
+                total_return_pct: report.total_return_pct,
+                max_drawdown_pct: report.max_drawdown_pct,
+                sharpe_ratio: report.sharpe_ratio,
+                total_trades: report.total_trades,
+                win_rate_pct: report.win_rate_pct,
                 ending_equity: report.ending_equity,
             });
         }
@@ -1691,6 +1701,52 @@ impl BacktestBatchArgs {
         }
         Ok(())
     }
+}
+
+fn expand_config_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out: BTreeSet<PathBuf> = BTreeSet::new();
+    for input in inputs {
+        let raw = input.to_string_lossy();
+        let looks_like_glob = raw.contains('*') || raw.contains('?') || raw.contains('[');
+        if looks_like_glob {
+            for entry in glob::glob(&raw)
+                .map_err(|err| anyhow!("invalid glob '{}': {err}", raw))?
+            {
+                let path = entry?;
+                if path.is_dir() {
+                    collect_toml_files(&path, &mut out)?;
+                } else if path.is_file() {
+                    out.insert(path);
+                }
+            }
+            continue;
+        }
+        if input.is_dir() {
+            collect_toml_files(input, &mut out)?;
+            continue;
+        }
+        if input.is_file() {
+            out.insert(input.clone());
+            continue;
+        }
+        return Err(anyhow!("config path does not exist: {}", input.display()));
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn collect_toml_files(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_toml_files(&path, out)?;
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+            out.insert(path);
+        }
+    }
+    Ok(())
 }
 
 async fn build_sim_execution_client(
@@ -2423,6 +2479,11 @@ struct BatchRow {
     signals: usize,
     orders: usize,
     dropped_orders: usize,
+    total_return_pct: f64,
+    max_drawdown_pct: f64,
+    sharpe_ratio: f64,
+    total_trades: usize,
+    win_rate_pct: f64,
     ending_equity: f64,
 }
 

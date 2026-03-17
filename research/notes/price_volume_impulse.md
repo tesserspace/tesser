@@ -129,6 +129,30 @@ cargo run -p tesser-cli -- backtest run \
   --fee-bps 2
 ```
 
+### 5.1 和基准/随机策略对比（推荐先做）
+
+单次回测的收益数字很容易被样本长度和随机性误导，因此建议先用 batch 对比：
+
+```bash
+cargo run -p tesser-cli -- backtest batch \
+  --config 'research/strategies/*btc_sample.toml' \
+  --data examples/data/btcusdt_1m_sample.parquet \
+  --slippage-bps 2 \
+  --fee-bps 2 \
+  --output /tmp/btc_sample_suite.csv
+```
+
+其中：
+
+- `research/strategies/price_volume_impulse_btc_sample.toml`：PVI 策略
+- `research/strategies/coinflip_btc_sample.toml`：可复现“随机买卖”基准（`CoinFlip`）
+- `research/strategies/always_long_btc_sample.toml`：Buy&Hold 基准（`AlwaysLong`）
+
+如果 PVI 在这类基准上没有持续优势（尤其在更长周期与多阶段数据上），就应该把它视为“无效代理”，转向：
+
+- 更长样本与更严谨的 walk-forward（见本笔记第 4 节脚本），或
+- 引入链上指标（REV/priority fee/staking）作为真正的 SOL 因子（见 RFC 0001）。
+
 批量回测（将 `walk_forward_pvi.py` 生成的多个 TOML 放到同一目录）：
 
 ```bash

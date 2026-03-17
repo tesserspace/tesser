@@ -4711,6 +4711,7 @@ dependencies = [
  "crossterm",
  "csv",
  "futures",
+ "glob",
  "hyper 0.14.32",
  "parquet",
  "prometheus",

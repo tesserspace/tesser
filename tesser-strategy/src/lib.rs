@@ -867,6 +867,278 @@ impl Strategy for BollingerBreakout {
 
 register_strategy!(BollingerBreakout, "BollingerBreakout");
 
+/// Simple buy-and-hold baseline (enters long once and never exits).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AlwaysLongConfig {
+    pub symbol: Symbol,
+    pub min_samples: usize,
+}
+
+impl Default for AlwaysLongConfig {
+    fn default() -> Self {
+        Self {
+            symbol: "BTCUSDT".into(),
+            min_samples: 1,
+        }
+    }
+}
+
+pub struct AlwaysLong {
+    cfg: AlwaysLongConfig,
+    signals: Vec<Signal>,
+    entered: bool,
+    samples: usize,
+}
+
+impl Default for AlwaysLong {
+    fn default() -> Self {
+        Self {
+            cfg: AlwaysLongConfig::default(),
+            signals: Vec::new(),
+            entered: false,
+            samples: 0,
+        }
+    }
+}
+
+#[async_trait]
+impl Strategy for AlwaysLong {
+    fn name(&self) -> &str {
+        "always-long"
+    }
+
+    fn symbol(&self) -> Symbol {
+        self.cfg.symbol
+    }
+
+    fn configure(&mut self, params: toml::Value) -> StrategyResult<()> {
+        let cfg: AlwaysLongConfig = params.try_into().map_err(|err: toml::de::Error| {
+            StrategyError::InvalidConfig(format!("failed to parse AlwaysLong config: {err}"))
+        })?;
+        self.cfg = cfg;
+        self.signals.clear();
+        self.entered = false;
+        self.samples = 0;
+        Ok(())
+    }
+
+    async fn on_tick(&mut self, _ctx: &StrategyContext, _tick: &Tick) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    async fn on_candle(&mut self, ctx: &StrategyContext, candle: &Candle) -> StrategyResult<()> {
+        if candle.symbol != self.cfg.symbol {
+            return Ok(());
+        }
+        self.samples += 1;
+        if self.samples < self.cfg.min_samples {
+            return Ok(());
+        }
+        if self.entered || ctx.position(self.cfg.symbol).and_then(|pos| pos.side).is_some() {
+            return Ok(());
+        }
+        self.signals
+            .push(Signal::new(self.cfg.symbol, SignalKind::EnterLong, 0.5));
+        self.entered = true;
+        Ok(())
+    }
+
+    async fn on_order_book(
+        &mut self,
+        _ctx: &StrategyContext,
+        _book: &OrderBook,
+    ) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    async fn on_fill(&mut self, _ctx: &StrategyContext, _fill: &Fill) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    fn drain_signals(&mut self) -> Vec<Signal> {
+        std::mem::take(&mut self.signals)
+    }
+}
+
+register_strategy!(AlwaysLong, "AlwaysLong");
+
+/// Deterministic random baseline strategy (coin-flip entry/exit).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CoinFlipConfig {
+    pub symbol: Symbol,
+    pub min_samples: usize,
+    pub decision_interval: usize,
+    pub exit_prob: f64,
+    pub seed: u64,
+}
+
+impl Default for CoinFlipConfig {
+    fn default() -> Self {
+        Self {
+            symbol: "BTCUSDT".into(),
+            min_samples: 64,
+            decision_interval: 10,
+            exit_prob: 0.25,
+            seed: 1,
+        }
+    }
+}
+
+pub struct CoinFlip {
+    cfg: CoinFlipConfig,
+    signals: Vec<Signal>,
+    samples: usize,
+    rng_state: u64,
+    synthetic_side: Option<tesser_core::Side>,
+}
+
+impl Default for CoinFlip {
+    fn default() -> Self {
+        let cfg = CoinFlipConfig::default();
+        Self {
+            rng_state: cfg.seed,
+            cfg,
+            signals: Vec::new(),
+            samples: 0,
+            synthetic_side: None,
+        }
+    }
+}
+
+impl CoinFlip {
+    fn rebuild(&mut self) {
+        self.signals.clear();
+        self.samples = 0;
+        self.rng_state = self.cfg.seed;
+        self.synthetic_side = None;
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // PCG-style LCG (deterministic, no extra deps)
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(6364136223846793005_u64)
+            .wrapping_add(1);
+        self.rng_state
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        // Take top 53 bits to form a f64 in [0, 1)
+        let value = self.next_u64() >> 11;
+        (value as f64) / ((1_u64 << 53) as f64)
+    }
+
+    fn current_side(&self, ctx: &StrategyContext) -> Option<tesser_core::Side> {
+        ctx.position(self.cfg.symbol)
+            .and_then(|position| position.side)
+            .or(self.synthetic_side)
+    }
+}
+
+#[async_trait]
+impl Strategy for CoinFlip {
+    fn name(&self) -> &str {
+        "coin-flip"
+    }
+
+    fn symbol(&self) -> Symbol {
+        self.cfg.symbol
+    }
+
+    fn configure(&mut self, params: toml::Value) -> StrategyResult<()> {
+        let cfg: CoinFlipConfig = params.try_into().map_err(|err: toml::de::Error| {
+            StrategyError::InvalidConfig(format!("failed to parse CoinFlip config: {err}"))
+        })?;
+        if cfg.decision_interval == 0 {
+            return Err(StrategyError::InvalidConfig(
+                "decision_interval must be greater than zero".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&cfg.exit_prob) {
+            return Err(StrategyError::InvalidConfig(
+                "exit_prob must be within [0, 1]".into(),
+            ));
+        }
+        self.cfg = cfg;
+        self.rebuild();
+        Ok(())
+    }
+
+    async fn on_tick(&mut self, _ctx: &StrategyContext, _tick: &Tick) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    async fn on_candle(&mut self, ctx: &StrategyContext, candle: &Candle) -> StrategyResult<()> {
+        if candle.symbol != self.cfg.symbol {
+            return Ok(());
+        }
+        self.samples += 1;
+        if self.samples < self.cfg.min_samples {
+            return Ok(());
+        }
+        if self.samples % self.cfg.decision_interval != 0 {
+            return Ok(());
+        }
+
+        let u = self.next_f64();
+        match self.current_side(ctx) {
+            None => {
+                if u < 0.5 {
+                    self.signals.push(Signal::new(
+                        self.cfg.symbol,
+                        SignalKind::EnterLong,
+                        0.5,
+                    ));
+                    self.synthetic_side = Some(tesser_core::Side::Buy);
+                } else {
+                    self.signals.push(Signal::new(
+                        self.cfg.symbol,
+                        SignalKind::EnterShort,
+                        0.5,
+                    ));
+                    self.synthetic_side = Some(tesser_core::Side::Sell);
+                }
+            }
+            Some(tesser_core::Side::Buy) => {
+                if u < self.cfg.exit_prob {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::ExitLong, 0.5));
+                    self.synthetic_side = None;
+                }
+            }
+            Some(tesser_core::Side::Sell) => {
+                if u < self.cfg.exit_prob {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::ExitShort, 0.5));
+                    self.synthetic_side = None;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn on_order_book(
+        &mut self,
+        _ctx: &StrategyContext,
+        _book: &OrderBook,
+    ) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    async fn on_fill(&mut self, _ctx: &StrategyContext, _fill: &Fill) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    fn drain_signals(&mut self) -> Vec<Signal> {
+        std::mem::take(&mut self.signals)
+    }
+}
+
+register_strategy!(CoinFlip, "CoinFlip", aliases = ["Random", "Coinflip"]);
+
 /// Volume-confirmed momentum strategy based on the `PriceVolumeImpulse` factor.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]

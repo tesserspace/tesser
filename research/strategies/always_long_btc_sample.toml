@@ -1,0 +1,6 @@
+strategy_name = "AlwaysLong"
+
+[params]
+symbol = "BTCUSDT"
+min_samples = 1
+

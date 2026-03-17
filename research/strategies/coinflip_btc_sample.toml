@@ -1,0 +1,9 @@
+strategy_name = "CoinFlip"
+
+[params]
+symbol = "BTCUSDT"
+min_samples = 64
+decision_interval = 10
+exit_prob = 0.25
+seed = 1
+
