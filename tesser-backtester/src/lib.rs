@@ -250,6 +250,14 @@ impl Backtester {
     }
 
     async fn handle_tick_event(&mut self, tick: Tick) -> anyhow::Result<()> {
+        if let Some(paper_client) = self
+            .execution
+            .client()
+            .as_any()
+            .downcast_ref::<PaperExecutionClient>()
+        {
+            paper_client.update_price(&tick.symbol, tick.price);
+        }
         self.strategy_ctx.push_tick(tick.clone());
         self.strategy
             .on_tick(&self.strategy_ctx, &tick)
@@ -276,6 +284,7 @@ impl Backtester {
             .as_any()
             .downcast_ref::<PaperExecutionClient>()
         {
+            paper_client.update_price(&candle.symbol, candle.close);
             let triggered_fills = paper_client
                 .check_triggers(&candle)
                 .await

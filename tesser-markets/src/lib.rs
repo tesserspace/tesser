@@ -54,10 +54,25 @@ impl MarketRegistry {
     /// Retrieve instrument metadata for a symbol.
     pub fn get(&self, symbol: impl Into<Symbol>) -> Option<Instrument> {
         let symbol = symbol.into();
-        self.inner
-            .read()
-            .ok()
-            .and_then(|map| map.get(&symbol).cloned())
+        let map = self.inner.read().ok()?;
+        if let Some(instrument) = map.get(&symbol).cloned() {
+            return Some(instrument);
+        }
+        if symbol.exchange != ExchangeId::UNSPECIFIED {
+            return None;
+        }
+
+        let target_code = symbol.code();
+        map.iter()
+            .filter_map(|(key, instrument)| {
+                if key.code() == target_code {
+                    Some((*key, instrument.clone()))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(key, _)| key.exchange.as_raw())
+            .map(|(_, instrument)| instrument)
     }
 
     /// Validate that each supplied symbol exists.

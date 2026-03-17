@@ -119,6 +119,16 @@ cargo run -p tesser-cli -- backtest run \
   --fee-bps 2
 ```
 
+仓库内置样例数据（BTC 1m parquet）可直接跑通：
+
+```bash
+cargo run -p tesser-cli -- backtest run \
+  --strategy-config research/strategies/price_volume_impulse_btc_sample.toml \
+  --data examples/data/btcusdt_1m_sample.parquet \
+  --slippage-bps 2 \
+  --fee-bps 2
+```
+
 批量回测（将 `walk_forward_pvi.py` 生成的多个 TOML 放到同一目录）：
 
 ```bash
@@ -142,4 +152,3 @@ cargo run -p tesser-cli -- backtest batch \
 ### 6.2 需要链上数据时（RFC 方向）
 
 当你希望落地“真实 REV 因子”（Base Fee / Priority Fee / Tips）时，建议给 tesser 增加一类 `OnChainMetric` 事件流（详见 `RESEARCH.tmp.md` 里的 RFC 建议段落）。
-
