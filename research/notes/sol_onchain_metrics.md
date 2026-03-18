@@ -45,6 +45,24 @@ cargo run -p tesser-cli -- backtest run \
 3. **Dune / Flipside / 自建索引（SQL → CSV → parquet）**
    - 可完全复现，但工程量更大
 
+### Blockworks 指标接口（已验证文档）
+
+Blockworks 文档给出的 base URL 与 auth header：
+
+- Base: `https://api.blockworks.com`
+- Auth: `x-api-key: YOUR_API_KEY`
+
+SOL 优先级费用（daily）：
+
+- `GET /v1/metrics/transaction-priority-fee-total-native?project=solana`
+  - 单位：SOL
+  - 返回：`{"solana":[{"date":"YYYY-MM-DD","value":...}, ...]}`
+
+（可选）REV（daily）：
+
+- `GET /v1/metrics/rev-native?project=solana`
+  - 单位：SOL
+
 落地建议：
 
 - 先把你能获得的 priority fees 历史序列导出成 CSV（至少包含 `timestamp,value`）。
@@ -88,6 +106,19 @@ cargo run -p tesser-cli -- data normalize-metrics \
 - 或直接用 “token supply staked” 等已汇总指标
 
 数据源通常也可从 Blockworks / Dune / Flipside 获得。若走 RPC，自行计算需要额外处理 supply 定义与时间对齐。
+
+### Blockworks 上的 staking 口径提示
+
+Blockworks 提供的 `token-supply-staked` 在文档口径中是 **USD 计价** 的 staked value（daily）：
+
+- `GET /v1/metrics/token-supply-staked?project=solana`
+
+如果你需要“质押参与率（token 数量口径）”，可以用以下方式近似得到：
+
+- staked_tokens ≈ token_supply_staked_usd / token_price_usd
+  - `GET /v1/metrics/token-price-usd?project=solana`
+- stake_ratio ≈ staked_tokens / token_supply
+  - `GET /v1/metrics/token-supply?project=solana`
 
 ## 6) REV：第三顺位
 
