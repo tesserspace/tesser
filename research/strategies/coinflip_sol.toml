@@ -1,0 +1,10 @@
+[strategy]
+name = "CoinFlip"
+
+[strategy.params]
+symbol = "SOLUSDT"
+min_samples = 64
+decision_interval = 5
+exit_prob = 0.5
+seed = 1337
+

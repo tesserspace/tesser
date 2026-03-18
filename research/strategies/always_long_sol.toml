@@ -1,0 +1,7 @@
+[strategy]
+name = "AlwaysLong"
+
+[strategy.params]
+symbol = "SOLUSDT"
+min_samples = 1
+
