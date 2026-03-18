@@ -105,3 +105,5 @@ cargo run -p tesser-cli -- data normalize-metrics \
 附：策略示例
 
 - `research/strategies/metric_trend_filter_sol.toml`：`MetricTrendFilter`，用 `sol.priority_fees` 的 rolling Z-score 作为趋势策略开仓过滤。
+- `research/strategies/always_long_sol.toml`：基线（buy & hold）。
+- `research/strategies/coinflip_sol.toml`：基线（随机买卖，确定性 seed）。
