@@ -296,6 +296,9 @@ pub struct DataNormalizeMetricsArgs {
     /// Output parquet file path
     #[arg(long)]
     output: PathBuf,
+    /// Lag applied to parsed timestamps (seconds). Use 86400 for daily series to avoid look-ahead.
+    #[arg(long, default_value_t = 0)]
+    lag_seconds: i64,
     /// Default symbol used when CSV lacks a symbol column
     #[arg(long)]
     symbol: Option<String>,
@@ -848,7 +851,14 @@ impl DataNormalizeMetricsArgs {
         for record in reader.deserialize::<MetricCsvRow>() {
             let row = record.with_context(|| format!("invalid row in {}", self.input.display()))?;
             let ts = parse_metric_datetime(&row.timestamp)
-                .with_context(|| format!("invalid timestamp '{}' in {}", row.timestamp, self.input.display()))?;
+                .with_context(|| {
+                    format!(
+                        "invalid timestamp '{}' in {}",
+                        row.timestamp,
+                        self.input.display()
+                    )
+                })?
+                + Duration::seconds(self.lag_seconds);
 
             let symbol = row
                 .symbol
@@ -2024,6 +2034,28 @@ mod tests {
             initial_balance_for_asset(&balances, target),
             Decimal::new(7_500, 0)
         );
+    }
+
+    #[test]
+    fn parse_metric_datetime_accepts_date_and_epoch_units() {
+        let date = parse_metric_datetime("2026-03-18").unwrap();
+        let expected_date = DateTime::<Utc>::from_naive_utc_and_offset(
+            NaiveDate::from_ymd_opt(2026, 3, 18)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+            Utc,
+        );
+        assert_eq!(date, expected_date);
+
+        let seconds = parse_metric_datetime("1700000000").unwrap();
+        assert_eq!(seconds, DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap());
+
+        let millis = parse_metric_datetime("1700000000000").unwrap();
+        assert_eq!(millis, tesser_core::from_millis(1_700_000_000_000).unwrap());
+
+        let nanos = parse_metric_datetime("1700000000000000000").unwrap();
+        assert_eq!(nanos, tesser_core::from_nanos(1_700_000_000_000_000_000).unwrap());
     }
 }
 

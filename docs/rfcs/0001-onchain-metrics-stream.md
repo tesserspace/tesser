@@ -106,3 +106,9 @@ Add a small `research/scripts/` helper to align metrics to candles (forward-fill
 - Do we standardize metric time zones / units (e.g. USD vs token-denominated)?
 - How do we represent “per-interval” metrics vs instantaneous gauges (sum vs last)?
 - What is the default lag policy to avoid look-ahead when metrics are published late?
+
+### Note on daily metrics
+
+Many provider series are *daily aggregates* labeled by `date=YYYY-MM-DD`. For conservative backtests,
+prefer shifting (lagging) the observation timestamp by 1 day so you only trade on a value after it
+could have been observed in reality.

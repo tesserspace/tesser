@@ -68,6 +68,14 @@ SOL 优先级费用（daily）：
 - 先把你能获得的 priority fees 历史序列导出成 CSV（至少包含 `timestamp,value`）。
 - 用脚本 `research/scripts/metric_csv_to_parquet.py` 转成 canonical parquet，再跑回测。
 
+### 防止日频指标“前瞻”（强烈建议）
+
+Blockworks 这类指标通常是 **按日聚合**（例如 `date=2026-02-19` 对应当日整天发生的费用/REV），在真实交易中你往往只能在 **收盘后/次日** 获得完整值。
+
+为了让回测更保守、可复现，建议在转换 metric parquet 时统一加 lag：
+
+- 日频：`--lag-seconds 86400`（把 2026-02-19 的值推迟到 2026-02-20 才“可用”）
+
 ## 4) CSV → Parquet 转换（metric_csv_to_parquet.py）
 
 输入 CSV 约定：
@@ -95,7 +103,8 @@ cargo run -p tesser-cli -- data normalize-metrics \
   --output /path/to/priority_fees.parquet \
   --symbol SOLUSDT \
   --metric sol.priority_fees \
-  --source blockworks
+  --source blockworks \
+  --lag-seconds 86400
 ```
 
 ## 5) Staking participation：下一步（第二顺位）
@@ -120,6 +129,39 @@ Blockworks 提供的 `token-supply-staked` 在文档口径中是 **USD 计价** 
 - stake_ratio ≈ staked_tokens / token_supply
   - `GET /v1/metrics/token-supply?project=solana`
 
+### 推荐落地流程（Blockworks → stake_ratio.parquet）
+
+1) 拉三条原始 series（CSV）
+
+```bash
+export BW_KEY=...
+python3 research/scripts/blockworks_fetch_metric.py --metric token-supply --project solana --output /tmp/sol_token_supply.csv
+python3 research/scripts/blockworks_fetch_metric.py --metric token-price-usd --project solana --output /tmp/sol_token_price_usd.csv
+python3 research/scripts/blockworks_fetch_metric.py --metric token-supply-staked --project solana --output /tmp/sol_token_supply_staked_usd.csv
+```
+
+2) 生成 stake_ratio（CSV）
+
+```bash
+python3 research/scripts/derive_stake_ratio.py \
+  --token-supply /tmp/sol_token_supply.csv \
+  --token-price-usd /tmp/sol_token_price_usd.csv \
+  --token-supply-staked-usd /tmp/sol_token_supply_staked_usd.csv \
+  --output /tmp/sol_stake_ratio.csv
+```
+
+3) normalize 成 parquet（建议 lag）
+
+```bash
+cargo run -p tesser-cli -- data normalize-metrics \
+  --input /tmp/sol_stake_ratio.csv \
+  --output /tmp/sol_stake_ratio.parquet \
+  --symbol SOLUSDT \
+  --metric sol.stake_ratio \
+  --source blockworks_derived \
+  --lag-seconds 86400
+```
+
 ## 6) REV：第三顺位
 
 建议把 REV 做成多条 metric（方便拆解/组合）：
@@ -131,10 +173,27 @@ Blockworks 提供的 `token-supply-staked` 在文档口径中是 **USD 计价** 
 
 同时保留 `source`，方便日后对齐不同提供方口径。
 
+### 推荐落地流程（Blockworks → rev_total.parquet）
+
+```bash
+export BW_KEY=...
+python3 research/scripts/blockworks_fetch_metric.py --metric rev-native --project solana --output /tmp/sol_rev_native.csv
+
+cargo run -p tesser-cli -- data normalize-metrics \
+  --input /tmp/sol_rev_native.csv \
+  --output /tmp/sol_rev_total.parquet \
+  --symbol SOLUSDT \
+  --metric sol.rev_total \
+  --source blockworks \
+  --lag-seconds 86400
+```
+
 ---
 
 附：策略示例
 
 - `research/strategies/metric_trend_filter_sol.toml`：`MetricTrendFilter`，用 `sol.priority_fees` 的 rolling Z-score 作为趋势策略开仓过滤。
+- `research/strategies/metric_trend_filter_sol_rev.toml`：同策略，换成 `sol.rev_total`。
+- `research/strategies/metric_trend_filter_sol_stake_ratio.toml`：同策略，换成 `sol.stake_ratio`。
 - `research/strategies/always_long_sol.toml`：基线（buy & hold）。
 - `research/strategies/coinflip_sol.toml`：基线（随机买卖，确定性 seed）。

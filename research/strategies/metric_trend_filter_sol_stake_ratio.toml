@@ -1,0 +1,13 @@
+[strategy]
+name = "MetricTrendFilter"
+
+[strategy.params]
+symbol = "SOLUSDT"
+metric = "sol.stake_ratio"
+metric_period = 60
+metric_z_entry = 1.0
+metric_z_exit = 0.25
+fast_ma = 20
+slow_ma = 50
+allow_short = false
+
