@@ -31,6 +31,21 @@ pub fn canonical_decimal_type() -> DataType {
     DataType::Decimal128(CANONICAL_DECIMAL_PRECISION, CANONICAL_DECIMAL_SCALE)
 }
 
+/// Arrow schema for canonical on-chain metric data sets.
+pub fn canonical_metric_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            false,
+        ),
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("metric", DataType::Utf8, false),
+        Field::new("value", canonical_decimal_type(), false),
+        Field::new("source", DataType::Utf8, true),
+    ]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,5 +63,16 @@ mod tests {
         );
         let interval = schema.field_with_name("interval").unwrap();
         assert_eq!(interval.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn metric_schema_contains_expected_fields() {
+        let schema = canonical_metric_schema();
+        assert_eq!(schema.fields().len(), 5);
+        assert!(schema.field_with_name("timestamp").is_ok());
+        assert!(schema.field_with_name("symbol").is_ok());
+        assert!(schema.field_with_name("metric").is_ok());
+        assert!(schema.field_with_name("value").is_ok());
+        assert!(schema.field_with_name("source").is_ok());
     }
 }

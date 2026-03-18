@@ -10,7 +10,11 @@ use crate::telemetry::init_tracing;
 use crate::tui;
 use crate::PublicChannel;
 use arrow::util::pretty::print_batches;
+use arrow::array::{Decimal128Builder, StringBuilder, TimestampNanosecondBuilder};
+use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -50,7 +54,9 @@ use tesser_data::etl::{
 };
 use tesser_data::io::{self, DatasetFormat as IoDatasetFormat, StreamingTicksWriter};
 use tesser_data::merger::UnifiedEventStream;
+use tesser_data::metrics::MergedMetricStream;
 use tesser_data::parquet::ParquetMarketStream;
+use tesser_data::schema::{canonical_decimal_type, canonical_metric_schema, CANONICAL_DECIMAL_SCALE_U32};
 use tesser_data::transform::Resampler;
 use tesser_execution::{
     ExecutionEngine, FixedOrderSizer, NoopRiskChecker, OrderSizer, PanicCloseConfig,
@@ -125,6 +131,8 @@ pub enum DataCommand {
     InspectParquet(DataInspectParquetArgs),
     /// Normalize raw data into the canonical schema
     Normalize(DataNormalizeArgs),
+    /// Normalize on-chain metric CSV into canonical parquet
+    NormalizeMetrics(DataNormalizeMetricsArgs),
 }
 
 #[derive(Subcommand)]
@@ -278,6 +286,25 @@ pub struct DataNormalizeArgs {
     /// Override the canonical interval label defined in the mapping config
     #[arg(long)]
     pub interval: Option<String>,
+}
+
+#[derive(Args)]
+pub struct DataNormalizeMetricsArgs {
+    /// Input CSV path containing at least timestamp,value columns
+    #[arg(long)]
+    input: PathBuf,
+    /// Output parquet file path
+    #[arg(long)]
+    output: PathBuf,
+    /// Default symbol used when CSV lacks a symbol column
+    #[arg(long)]
+    symbol: Option<String>,
+    /// Default metric id used when CSV lacks a metric column
+    #[arg(long)]
+    metric: Option<String>,
+    /// Default source used when CSV lacks a source column
+    #[arg(long)]
+    source: Option<String>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, ValueEnum)]
@@ -797,6 +824,90 @@ impl DataNormalizeArgs {
     }
 }
 
+#[derive(Deserialize)]
+struct MetricCsvRow {
+    timestamp: String,
+    value: String,
+    symbol: Option<String>,
+    metric: Option<String>,
+    source: Option<String>,
+}
+
+impl DataNormalizeMetricsArgs {
+    fn run(&self) -> Result<()> {
+        let mut reader = csv::Reader::from_path(&self.input)
+            .with_context(|| format!("failed to open {}", self.input.display()))?;
+
+        let schema = canonical_metric_schema();
+        let mut timestamps = TimestampNanosecondBuilder::new();
+        let mut symbols = StringBuilder::new();
+        let mut metrics = StringBuilder::new();
+        let mut values = Decimal128Builder::new().with_data_type(canonical_decimal_type());
+        let mut sources = StringBuilder::new();
+
+        for record in reader.deserialize::<MetricCsvRow>() {
+            let row = record.with_context(|| format!("invalid row in {}", self.input.display()))?;
+            let ts = parse_metric_datetime(&row.timestamp)
+                .with_context(|| format!("invalid timestamp '{}' in {}", row.timestamp, self.input.display()))?;
+
+            let symbol = row
+                .symbol
+                .or_else(|| self.symbol.clone())
+                .ok_or_else(|| anyhow!("missing symbol column and no --symbol provided"))?;
+            let metric = row
+                .metric
+                .or_else(|| self.metric.clone())
+                .ok_or_else(|| anyhow!("missing metric column and no --metric provided"))?;
+            let source = row.source.or_else(|| self.source.clone());
+
+            let mut value = Decimal::from_str(&row.value).with_context(|| {
+                format!("invalid value '{}' in {}", row.value, self.input.display())
+            })?;
+            value.rescale(CANONICAL_DECIMAL_SCALE_U32);
+
+            let nanos = ts.timestamp_nanos_opt().unwrap_or_else(|| ts.timestamp_micros() * 1_000);
+            timestamps.append_value(nanos);
+            symbols.append_value(symbol);
+            metrics.append_value(metric);
+            values.append_value(value.mantissa());
+            if let Some(source) = source {
+                sources.append_value(source);
+            } else {
+                sources.append_null();
+            }
+        }
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(timestamps.finish()),
+                Arc::new(symbols.finish()),
+                Arc::new(metrics.finish()),
+                Arc::new(values.finish()),
+                Arc::new(sources.finish()),
+            ],
+        )
+        .context("failed to build metric record batch")?;
+
+        if let Some(parent) = self.output.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let file = File::create(&self.output)
+            .with_context(|| format!("failed to create {}", self.output.display()))?;
+        let props = WriterProperties::builder().build();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        info!(
+            rows = batch.num_rows(),
+            output = %self.output.display(),
+            "normalized metric parquet written"
+        );
+        Ok(())
+    }
+}
+
 impl From<DataPartitionArg> for EtlPartitioning {
     fn from(value: DataPartitionArg) -> Self {
         match value {
@@ -1052,6 +1163,14 @@ pub struct BacktestRunArgs {
     /// One or more canonical parquet files produced via `tesser-cli data normalize`
     #[arg(long = "data", value_name = "PATH", num_args = 0.., action = clap::ArgAction::Append)]
     data_paths: Vec<PathBuf>,
+    /// One or more canonical on-chain metric parquet files
+    #[arg(
+        long = "metric-data",
+        value_name = "PATH",
+        num_args = 0..,
+        action = clap::ArgAction::Append
+    )]
+    metric_paths: Vec<PathBuf>,
     #[arg(long, default_value_t = 500)]
     candles: usize,
     #[arg(long, default_value = "0.01")]
@@ -1100,6 +1219,14 @@ pub struct BacktestBatchArgs {
     /// Canonical parquet paths available to every strategy
     #[arg(long = "data", value_name = "PATH", num_args = 1.., action = clap::ArgAction::Append)]
     data_paths: Vec<PathBuf>,
+    /// Canonical on-chain metric parquet paths available to every strategy
+    #[arg(
+        long = "metric-data",
+        value_name = "PATH",
+        num_args = 0..,
+        action = clap::ArgAction::Append
+    )]
+    metric_paths: Vec<PathBuf>,
     #[arg(long, default_value = "0.01")]
     quantity: Decimal,
     /// Optional output CSV summarizing results
@@ -1379,6 +1506,9 @@ async fn handle_data(cmd: DataCommand, config: &AppConfig) -> Result<()> {
         DataCommand::Normalize(args) => {
             args.run()?;
         }
+        DataCommand::NormalizeMetrics(args) => {
+            args.run()?;
+        }
     }
     Ok(())
 }
@@ -1508,6 +1638,13 @@ impl BacktestRunArgs {
         cfg.execution.latency_candles = self.latency_candles.max(1);
         cfg.mode = mode;
 
+        let metric_stream = if self.metric_paths.is_empty() {
+            None
+        } else {
+            ensure_parquet_files(&self.metric_paths, "--metric-data")?;
+            Some(MergedMetricStream::new(self.metric_paths.clone()))
+        };
+
         let report = Backtester::new(
             cfg,
             strategy,
@@ -1516,6 +1653,7 @@ impl BacktestRunArgs {
             market_registry,
             market_stream,
             event_stream,
+            metric_stream,
         )
         .run()
         .await
@@ -1632,6 +1770,9 @@ impl BacktestBatchArgs {
         let reporting_currency = AssetId::from(config.backtest.reporting_currency.as_str());
         let initial_balances = clone_initial_balances(&config.backtest);
         ensure_parquet_inputs(&self.data_paths)?;
+        if !self.metric_paths.is_empty() {
+            ensure_parquet_files(&self.metric_paths, "--metric-data")?;
+        }
         for config_path in &expanded_configs {
             let contents = std::fs::read_to_string(config_path).with_context(|| {
                 format!("failed to read strategy config {}", config_path.display())
@@ -1666,6 +1807,9 @@ impl BacktestBatchArgs {
             cfg.execution.fee_bps = self.fee_bps.max(Decimal::ZERO);
             cfg.execution.latency_candles = self.latency_candles.max(1);
 
+            let metric_stream = (!self.metric_paths.is_empty())
+                .then(|| MergedMetricStream::new(self.metric_paths.clone()));
+
             let report = Backtester::new(
                 cfg,
                 strategy,
@@ -1674,6 +1818,7 @@ impl BacktestBatchArgs {
                 market_registry.clone(),
                 Some(stream),
                 None,
+                metric_stream,
             )
             .run()
             .await
@@ -2136,6 +2281,31 @@ fn parse_datetime(value: &str) -> Result<DateTime<Utc>> {
     Err(anyhow!("unable to parse datetime '{value}'"))
 }
 
+fn parse_metric_datetime(value: &str) -> Result<DateTime<Utc>> {
+    if let Ok(dt) = parse_datetime(value) {
+        return Ok(dt);
+    }
+    let raw = value.trim();
+    let nanos_or_ms = raw
+        .parse::<i64>()
+        .with_context(|| format!("unable to parse datetime '{value}'"))?;
+    let abs = nanos_or_ms.saturating_abs();
+    // Heuristic:
+    // - >= 1e16 -> nanoseconds
+    // - >= 1e10 -> milliseconds
+    // - else -> seconds
+    if abs >= 10_000_000_000_000_000 {
+        return tesser_core::from_nanos(nanos_or_ms)
+            .ok_or_else(|| anyhow!("timestamp overflow for value {nanos_or_ms}"));
+    }
+    if abs >= 10_000_000_000 {
+        return tesser_core::from_millis(nanos_or_ms)
+            .ok_or_else(|| anyhow!("timestamp overflow for value {nanos_or_ms}"));
+    }
+    DateTime::<Utc>::from_timestamp(nanos_or_ms, 0)
+        .ok_or_else(|| anyhow!("timestamp overflow for value {nanos_or_ms}"))
+}
+
 #[derive(Deserialize)]
 struct CandleCsvRow {
     symbol: Option<String>,
@@ -2204,6 +2374,10 @@ fn ensure_parquet_inputs(paths: &[PathBuf]) -> Result<()> {
     if paths.is_empty() {
         bail!("provide at least one --data path (canonical parquet)");
     }
+    ensure_parquet_files(paths, "--data")
+}
+
+fn ensure_parquet_files(paths: &[PathBuf], flag: &str) -> Result<()> {
     for path in paths {
         let ext = path
             .extension()
@@ -2211,8 +2385,9 @@ fn ensure_parquet_inputs(paths: &[PathBuf]) -> Result<()> {
             .map(|ext| ext.to_ascii_lowercase());
         if ext.as_deref() != Some("parquet") {
             bail!(
-                "{} is not a parquet file; run `tesser-cli data normalize` before backtesting",
-                path.display()
+                "{} is not a parquet file; pass a canonical parquet via {} (hint: `tesser-cli data normalize`)",
+                path.display(),
+                flag
             );
         }
     }

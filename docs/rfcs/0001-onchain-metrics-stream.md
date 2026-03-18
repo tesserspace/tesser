@@ -40,21 +40,18 @@ As a result, strategies that want to trade “network revenue / activity” must
 
 ## Proposed Design
 
-### 1) `tesser-core`: new event + metric identifiers
+### 1) `tesser-core`: new metric type
 
 Introduce:
 
-- `MetricId` (enum or interned string), e.g. `rev_total`, `rev_priority_fee`, `rev_mev_tips`, `staking_rate`.
 - `OnChainMetric` (struct):
   - `symbol: Symbol`
-  - `metric: MetricId`
+  - `metric: String` (metric id, e.g. `sol.priority_fees`)
   - `value: Decimal`
   - `timestamp: NanoTime`
   - optional `source: String`
 
-Extend `MarketEvent` (or the engine’s event sum type) with:
-
-- `MarketEvent::Metric(OnChainMetric)`
+Note: we do **not** require adding a `MarketEvent::Metric` variant for backtesting. The backtester can ingest an independent metric stream and inject observations into `StrategyContext` at the correct time.
 
 ### 2) `tesser-data`: Parquet schema + readers
 
@@ -75,12 +72,7 @@ Extend `StrategyContext` to hold a bounded history per `(symbol, metric)`:
 - `metrics_for(symbol, metric) -> Option<&VecDeque<OnChainMetric>>`
 - `latest_metric(symbol, metric) -> Option<&OnChainMetric>`
 
-And a way for strategies to express subscriptions:
-
-- either:
-  - add a new hook `metric_subscriptions() -> Vec<(Symbol, MetricId)>`
-- or:
-  - keep `subscriptions()` but treat metrics as separately routed streams (preferred to avoid overloading `Symbol`).
+Metric routing is explicitly opt-in via the backtest harness / live engine wiring.
 
 ### 4) `tesser-cli`: backtest wiring
 
@@ -99,9 +91,18 @@ Add a small `research/scripts/` helper to align metrics to candles (forward-fill
 - Existing strategies remain unaffected.
 - Metrics are opt-in: if no metric stream is provided, metric accessors return `None`.
 
+## Status (Implemented on this branch)
+
+- `tesser-core`: `OnChainMetric { symbol, metric, value, timestamp, source }`
+- `tesser-data`: `canonical_metric_schema()` + `ParquetMetricStream` + `MergedMetricStream`
+- `tesser-strategy`: `StrategyContext::{push_metric, metrics_for, latest_metric_value}`
+- `tesser-backtester`: optional metric stream ingestion aligned to candle/tick timestamps
+- `tesser-cli`:
+  - `backtest run|batch --metric-data ...`
+  - `data normalize-metrics --input ... --output ...` (CSV → canonical metric parquet)
+
 ## Open Questions
 
 - Do we standardize metric time zones / units (e.g. USD vs token-denominated)?
 - How do we represent “per-interval” metrics vs instantaneous gauges (sum vs last)?
 - What is the default lag policy to avoid look-ahead when metrics are published late?
-

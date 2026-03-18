@@ -26,3 +26,10 @@ tesser-strategy = { version = "0.9.3", path = "../tesser-strategy" }
 tesser-paper = { version = "0.9.3", path = "../connectors/tesser-paper" }
 itertools = "0.13"
 rust_decimal.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+arrow.workspace = true
+parquet.workspace = true
+tempfile = "3.10"
+toml.workspace = true

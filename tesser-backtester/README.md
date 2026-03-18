@@ -13,7 +13,7 @@ Most users drive the backtester through `tesser-cli backtest run`, but you can e
 let cfg = BacktestConfig::new(symbol.clone());
 let market_registry = Arc::new(MarketRegistry::load_from_file("config/markets.toml")?);
 let stream: BacktestStream = Box::new(PaperMarketStream::from_data(symbol.clone(), Vec::new(), candles));
-let report = Backtester::new(cfg, strategy, execution, None, market_registry, Some(stream), None)
+let report = Backtester::new(cfg, strategy, execution, None, market_registry, Some(stream), None, None)
     .run()
     .await?;
 ```

@@ -15,10 +15,11 @@ use reporting::{PerformanceReport, Reporter};
 use rust_decimal::Decimal;
 use tesser_broker::MarketStream;
 use tesser_core::{
-    AssetId, Candle, DepthUpdate, Fill, InstrumentKind, Order, OrderBook, Price, Quantity, Side,
-    Symbol, Tick,
+    AssetId, Candle, DepthUpdate, Fill, InstrumentKind, OnChainMetric, Order, OrderBook, Price,
+    Quantity, Side, Symbol, Tick,
 };
 use tesser_data::merger::{UnifiedEvent, UnifiedEventKind};
+use tesser_data::metrics::MergedMetricStream;
 use tesser_execution::{ExecutionEngine, RiskContext};
 use tesser_ledger::{entries_from_fill, FillLedgerContext};
 use tesser_markets::MarketRegistry;
@@ -145,6 +146,8 @@ pub struct Backtester {
     matching_engine: Option<Arc<MatchingEngine>>,
     market_stream: Option<BacktestStream>,
     lob_stream: Option<MarketEventStream>,
+    metric_stream: Option<MergedMetricStream>,
+    next_metric: Option<OnChainMetric>,
     candle_index: usize,
     market_registry: Arc<MarketRegistry>,
 }
@@ -164,6 +167,7 @@ impl Backtester {
         market_registry: Arc<MarketRegistry>,
         market_stream: Option<BacktestStream>,
         lob_stream: Option<MarketEventStream>,
+        metric_stream: Option<MergedMetricStream>,
     ) -> Self {
         let portfolio_config = PortfolioConfig {
             initial_balances: config.initial_balances.clone(),
@@ -182,6 +186,8 @@ impl Backtester {
             matching_engine,
             market_stream,
             lob_stream,
+            metric_stream,
+            next_metric: None,
             candle_index: 0,
             market_registry,
         }
@@ -202,39 +208,61 @@ impl Backtester {
             return Err(anyhow!("candle mode requires a market stream"));
         }
 
+        let mut tick_buf: Option<Tick> = None;
+        let mut candle_buf: Option<Candle> = None;
+
         loop {
-            let mut progressed = false;
+            let stream = self
+                .market_stream
+                .as_mut()
+                .ok_or_else(|| anyhow!("market stream missing"))?;
 
-            let tick = {
-                let stream = self
-                    .market_stream
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("market stream missing"))?;
-                stream.next_tick().await?
-            };
-            if let Some(tick) = tick {
-                self.handle_tick_event(tick)
-                    .await
-                    .context("failed to process tick event")?;
-                progressed = true;
+            if tick_buf.is_none() {
+                tick_buf = stream.next_tick().await?;
+            }
+            if candle_buf.is_none() {
+                candle_buf = stream.next_candle().await?;
             }
 
-            let candle = {
-                let stream = self
-                    .market_stream
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("market stream missing"))?;
-                stream.next_candle().await?
-            };
-            if let Some(candle) = candle {
-                self.handle_candle_event(candle, &mut equity_curve, &mut all_fills)
-                    .await
-                    .context("failed to process candle event")?;
-                progressed = true;
-            }
-
-            if !progressed {
-                break;
+            match (&tick_buf, &candle_buf) {
+                (None, None) => break,
+                (Some(tick), None) => {
+                    self.consume_metrics_until(tick.exchange_timestamp)
+                        .await
+                        .context("failed to ingest metrics")?;
+                    let tick = tick_buf.take().expect("tick must exist");
+                    self.handle_tick_event(tick)
+                        .await
+                        .context("failed to process tick event")?;
+                }
+                (None, Some(candle)) => {
+                    self.consume_metrics_until(candle.timestamp)
+                        .await
+                        .context("failed to ingest metrics")?;
+                    let candle = candle_buf.take().expect("candle must exist");
+                    self.handle_candle_event(candle, &mut equity_curve, &mut all_fills)
+                        .await
+                        .context("failed to process candle event")?;
+                }
+                (Some(tick), Some(candle)) => {
+                    if tick.exchange_timestamp <= candle.timestamp {
+                        self.consume_metrics_until(tick.exchange_timestamp)
+                            .await
+                            .context("failed to ingest metrics")?;
+                        let tick = tick_buf.take().expect("tick must exist");
+                        self.handle_tick_event(tick)
+                            .await
+                            .context("failed to process tick event")?;
+                    } else {
+                        self.consume_metrics_until(candle.timestamp)
+                            .await
+                            .context("failed to ingest metrics")?;
+                        let candle = candle_buf.take().expect("candle must exist");
+                        self.handle_candle_event(candle, &mut equity_curve, &mut all_fills)
+                            .await
+                            .context("failed to process candle event")?;
+                    }
+                }
             }
         }
 
@@ -243,6 +271,9 @@ impl Backtester {
                 pending = self.pending.len(),
                 "pending fills remained when market stream ended"
             );
+        }
+        if self.next_metric.is_some() {
+            warn!("metric stream still had pending observations when market stream ended");
         }
 
         let reporter = Reporter::new(self.portfolio.initial_equity(), equity_curve, all_fills);
@@ -465,6 +496,9 @@ impl Backtester {
                 break;
             };
             let event = event?;
+            self.consume_metrics_until(event.timestamp)
+                .await
+                .context("failed to ingest metrics")?;
             matching.advance_time(event.timestamp).await;
             match &event.kind {
                 MarketEventKind::OrderBook(book) => {
@@ -504,6 +538,26 @@ impl Backtester {
 
         let reporter = Reporter::new(self.portfolio.initial_equity(), equity_curve, all_fills);
         reporter.calculate()
+    }
+
+    async fn consume_metrics_until(&mut self, ts: DateTime<Utc>) -> anyhow::Result<()> {
+        let Some(stream) = self.metric_stream.as_mut() else {
+            return Ok(());
+        };
+
+        loop {
+            if self.next_metric.is_none() {
+                self.next_metric = stream.next().await?;
+            }
+            let Some(metric) = self.next_metric.as_ref() else {
+                return Ok(());
+            };
+            if metric.timestamp > ts {
+                return Ok(());
+            }
+            let metric = self.next_metric.take().expect("metric must exist");
+            self.strategy_ctx.push_metric(metric);
+        }
     }
 
     async fn process_signals_tick(&mut self, fallback_price: Option<Price>) -> anyhow::Result<()> {

@@ -330,6 +330,22 @@ pub struct Candle {
     pub timestamp: NanoTime,
 }
 
+/// Generic on-chain metric point (e.g. REV, priority fees, staking rate).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OnChainMetric {
+    /// Symbol the metric belongs to (typically uses `ExchangeId::UNSPECIFIED`).
+    pub symbol: Symbol,
+    /// Metric identifier (e.g. "sol.priority_fees", "sol.rev_total").
+    pub metric: String,
+    /// Metric value in the metric's canonical unit.
+    pub value: Decimal,
+    /// Observation timestamp (UTC).
+    pub timestamp: NanoTime,
+    /// Optional data source label (e.g. "blockworks", "solana-rpc").
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
 /// Represents a single level in the order book.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct OrderBookLevel {

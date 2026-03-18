@@ -4618,10 +4618,14 @@ name = "tesser-backtester"
 version = "0.9.3"
 dependencies = [
  "anyhow",
+ "arrow",
+ "async-trait",
  "chrono",
  "futures",
  "itertools 0.13.0",
+ "parquet",
  "rust_decimal",
+ "tempfile",
  "tesser-broker",
  "tesser-core",
  "tesser-data",
@@ -4632,6 +4636,7 @@ dependencies = [
  "tesser-portfolio",
  "tesser-strategy",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
 ]

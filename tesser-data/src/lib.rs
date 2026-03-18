@@ -6,6 +6,7 @@ pub mod encoding;
 pub mod etl;
 pub mod io;
 pub mod merger;
+pub mod metrics;
 pub mod parquet;
 pub mod recorder;
 pub mod schema;

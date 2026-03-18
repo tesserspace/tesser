@@ -21,11 +21,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tesser_core::{
     Candle, ExecutionHint, ExitStrategy, Fill, OrderBook, Position, Quantity, Signal, SignalKind,
-    Symbol, Tick,
+    Symbol, Tick, OnChainMetric, NanoTime,
 };
 use tesser_cortex::{CortexConfig, CortexDevice, CortexEngine, FeatureBuffer};
 use tesser_indicators::{
     indicators::{Atr, BollingerBands, Ichimoku, IchimokuOutput, Macd, PriceVolumeImpulse, Rsi, Sma},
+    indicators::RollingZScore,
     Indicator,
 };
 use tesser_markets::MarketRegistry;
@@ -54,10 +55,12 @@ pub struct StrategyContext {
     recent_candles: VecDeque<Candle>,
     recent_ticks: VecDeque<Tick>,
     recent_order_books: VecDeque<OrderBook>,
+    recent_metrics: VecDeque<OnChainMetric>,
     positions: Vec<Position>,
     candle_index: HashMap<Symbol, VecDeque<Candle>>,
     tick_index: HashMap<Symbol, VecDeque<Tick>>,
     order_book_index: HashMap<Symbol, VecDeque<OrderBook>>,
+    metric_index: HashMap<(Symbol, String), VecDeque<OnChainMetric>>,
     position_index: HashMap<Symbol, Position>,
     max_history: usize,
     market_registry: Option<Arc<MarketRegistry>>,
@@ -71,10 +74,12 @@ impl StrategyContext {
             recent_candles: VecDeque::with_capacity(capacity),
             recent_ticks: VecDeque::with_capacity(capacity),
             recent_order_books: VecDeque::with_capacity(capacity),
+            recent_metrics: VecDeque::with_capacity(capacity),
             positions: Vec::new(),
             candle_index: HashMap::new(),
             tick_index: HashMap::new(),
             order_book_index: HashMap::new(),
+            metric_index: HashMap::new(),
             position_index: HashMap::new(),
             max_history: capacity,
             market_registry: None,
@@ -119,6 +124,18 @@ impl StrategyContext {
             .entry(symbol)
             .or_insert_with(|| VecDeque::with_capacity(self.max_history));
         Self::push_with_capacity(entry, book, self.max_history);
+    }
+
+    /// Push an on-chain metric point while respecting the configured history size.
+    pub fn push_metric(&mut self, metric: OnChainMetric) {
+        let symbol = metric.symbol;
+        let key = (symbol, metric.metric.clone());
+        Self::push_with_capacity(&mut self.recent_metrics, metric.clone(), self.max_history);
+        let entry = self
+            .metric_index
+            .entry(key)
+            .or_insert_with(|| VecDeque::with_capacity(self.max_history));
+        Self::push_with_capacity(entry, metric, self.max_history);
     }
 
     /// Replace the in-memory position snapshot.
@@ -168,6 +185,35 @@ impl StrategyContext {
     pub fn order_books_for(&self, symbol: impl Into<Symbol>) -> Option<&VecDeque<OrderBook>> {
         let symbol = symbol.into();
         self.order_book_index.get(&symbol)
+    }
+
+    /// Access recently observed on-chain metrics.
+    #[must_use]
+    pub fn metrics(&self) -> &VecDeque<OnChainMetric> {
+        &self.recent_metrics
+    }
+
+    /// Access metric history for a specific `(symbol, metric)` pair.
+    #[must_use]
+    pub fn metrics_for(
+        &self,
+        symbol: impl Into<Symbol>,
+        metric: &str,
+    ) -> Option<&VecDeque<OnChainMetric>> {
+        let symbol = symbol.into();
+        self.metric_index.get(&(symbol, metric.to_string()))
+    }
+
+    /// Returns the latest metric value for a `(symbol, metric)` pair.
+    #[must_use]
+    pub fn latest_metric_value(
+        &self,
+        symbol: impl Into<Symbol>,
+        metric: &str,
+    ) -> Option<Decimal> {
+        self.metrics_for(symbol, metric)
+            .and_then(|values| values.back())
+            .map(|m| m.value)
     }
 
     /// Access all tracked positions.
@@ -1375,6 +1421,201 @@ register_strategy!(
     "PriceVolumeImpulseTrend",
     aliases = ["PVI"]
 );
+
+/// Trend-following strategy gated by a rolling Z-score of an on-chain metric (e.g. priority fees).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MetricTrendFilterConfig {
+    pub symbol: Symbol,
+    /// Metric identifier (e.g. "sol.priority_fees", "sol.rev_total").
+    pub metric: String,
+    /// Rolling window size (in metric observations) for Z-score.
+    pub metric_period: usize,
+    /// Minimum absolute metric Z-score to allow entries.
+    pub metric_z_entry: Decimal,
+    /// Metric Z-score threshold to force exits when crossed against the position.
+    pub metric_z_exit: Decimal,
+    pub fast_ma: usize,
+    pub slow_ma: usize,
+    pub allow_short: bool,
+}
+
+impl Default for MetricTrendFilterConfig {
+    fn default() -> Self {
+        Self {
+            symbol: "SOLUSDT".into(),
+            metric: "sol.priority_fees".to_string(),
+            metric_period: 30,
+            metric_z_entry: Decimal::new(15, 1), // 1.5
+            metric_z_exit: Decimal::new(5, 1),   // 0.5
+            fast_ma: 20,
+            slow_ma: 50,
+            allow_short: false,
+        }
+    }
+}
+
+pub struct MetricTrendFilter {
+    cfg: MetricTrendFilterConfig,
+    fast: Sma<Candle>,
+    slow: Sma<Candle>,
+    metric_z: RollingZScore<Decimal>,
+    last_metric_ts: Option<NanoTime>,
+    current_metric_z: Option<Decimal>,
+    signals: Vec<Signal>,
+}
+
+impl Default for MetricTrendFilter {
+    fn default() -> Self {
+        let cfg = MetricTrendFilterConfig::default();
+        Self::new(cfg)
+    }
+}
+
+impl MetricTrendFilter {
+    pub fn new(cfg: MetricTrendFilterConfig) -> Self {
+        let fast = Sma::new(cfg.fast_ma.max(1)).unwrap_or_else(|_| Sma::new(1).expect("SMA(1)"));
+        let slow = Sma::new(cfg.slow_ma.max(1)).unwrap_or_else(|_| Sma::new(1).expect("SMA(1)"));
+        let metric_z = RollingZScore::new(cfg.metric_period.max(1))
+            .unwrap_or_else(|_| RollingZScore::new(1).expect("RollingZScore(1)"));
+        Self {
+            cfg,
+            fast,
+            slow,
+            metric_z,
+            last_metric_ts: None,
+            current_metric_z: None,
+            signals: Vec::new(),
+        }
+    }
+
+    fn rebuild_indicators(&mut self) -> StrategyResult<()> {
+        self.fast = Sma::new(self.cfg.fast_ma).map_err(|err| {
+            StrategyError::InvalidConfig(format!("failed to build fast SMA: {err}"))
+        })?;
+        self.slow = Sma::new(self.cfg.slow_ma).map_err(|err| {
+            StrategyError::InvalidConfig(format!("failed to build slow SMA: {err}"))
+        })?;
+        self.metric_z = RollingZScore::new(self.cfg.metric_period).map_err(|err| {
+            StrategyError::InvalidConfig(format!("failed to build RollingZScore: {err}"))
+        })?;
+        Ok(())
+    }
+
+    fn current_side(&self, ctx: &StrategyContext) -> Option<tesser_core::Side> {
+        ctx.position(self.cfg.symbol).and_then(|pos| pos.side)
+    }
+}
+
+#[async_trait]
+impl Strategy for MetricTrendFilter {
+    fn name(&self) -> &str {
+        "metric-trend-filter"
+    }
+
+    fn symbol(&self) -> Symbol {
+        self.cfg.symbol
+    }
+
+    fn configure(&mut self, params: toml::Value) -> StrategyResult<()> {
+        let cfg: MetricTrendFilterConfig = params.try_into().map_err(|err: toml::de::Error| {
+            StrategyError::InvalidConfig(format!("failed to parse MetricTrendFilter config: {err}"))
+        })?;
+        if cfg.metric.trim().is_empty() {
+            return Err(StrategyError::InvalidConfig(
+                "metric must be a non-empty string".into(),
+            ));
+        }
+        if cfg.metric_period == 0 {
+            return Err(StrategyError::InvalidConfig(
+                "metric_period must be greater than zero".into(),
+            ));
+        }
+        if cfg.fast_ma == 0 || cfg.slow_ma == 0 {
+            return Err(StrategyError::InvalidConfig(
+                "fast_ma and slow_ma must be greater than zero".into(),
+            ));
+        }
+        self.cfg = cfg;
+        self.signals.clear();
+        self.last_metric_ts = None;
+        self.current_metric_z = None;
+        self.rebuild_indicators()?;
+        Ok(())
+    }
+
+    async fn on_tick(&mut self, _ctx: &StrategyContext, _tick: &Tick) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    async fn on_candle(&mut self, ctx: &StrategyContext, candle: &Candle) -> StrategyResult<()> {
+        if candle.symbol != self.cfg.symbol {
+            return Ok(());
+        }
+
+        let fast = self.fast.next(candle.clone());
+        let slow = self.slow.next(candle.clone());
+
+        if let Some(history) = ctx.metrics_for(self.cfg.symbol, &self.cfg.metric) {
+            if let Some(latest) = history.back() {
+                if self
+                    .last_metric_ts
+                    .as_ref()
+                    .is_none_or(|prev| *prev != latest.timestamp)
+                {
+                    self.last_metric_ts = Some(latest.timestamp);
+                    self.current_metric_z = self.metric_z.next(latest.value);
+                }
+            }
+        }
+
+        let Some((fast, slow, metric_z)) = fast.zip(slow).zip(self.current_metric_z).map(
+            |((fast, slow), metric_z)| (fast, slow, metric_z),
+        ) else {
+            return Ok(());
+        };
+
+        let side = self.current_side(ctx);
+        match side {
+            None => {
+                if metric_z >= self.cfg.metric_z_entry && fast > slow {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::EnterLong, 0.75));
+                } else if self.cfg.allow_short
+                    && metric_z <= -self.cfg.metric_z_entry
+                    && fast < slow
+                {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::EnterShort, 0.75));
+                }
+            }
+            Some(tesser_core::Side::Buy) => {
+                if fast < slow || metric_z <= -self.cfg.metric_z_exit {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::ExitLong, 0.65));
+                }
+            }
+            Some(tesser_core::Side::Sell) => {
+                if fast > slow || metric_z >= self.cfg.metric_z_exit {
+                    self.signals
+                        .push(Signal::new(self.cfg.symbol, SignalKind::ExitShort, 0.65));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn on_fill(&mut self, _ctx: &StrategyContext, _fill: &Fill) -> StrategyResult<()> {
+        Ok(())
+    }
+
+    fn drain_signals(&mut self) -> Vec<Signal> {
+        std::mem::take(&mut self.signals)
+    }
+}
+
+register_strategy!(MetricTrendFilter, "MetricTrendFilter", aliases = ["MetricFilter"]);
 
 // -------------------------------------------------------------------------------------------------
 // Modern Strategies
