@@ -38,8 +38,10 @@ cargo run -p tesser-cli -- backtest run \
 1. **Blockworks Research API（历史序列，推荐）**
    - 覆盖 REV 及分解项（含 priority fees / base fees 等）与质押等指标
    - 通常需要 API Key
+   - 参考：`https://docs.blockworksresearch.com/api-reference/metrics`
 2. **Solana RPC `getRecentPrioritizationFees`（无需 Key，但只覆盖最近窗口）**
    - 适合“近实时监控/短窗研究”，不适合多年回测
+   - 参考：`https://solana.com/docs/rpc/http/getrecentprioritizationfees`
 3. **Dune / Flipside / 自建索引（SQL → CSV → parquet）**
    - 可完全复现，但工程量更大
 
