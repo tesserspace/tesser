@@ -1,0 +1,10 @@
+[[markets]]
+exchange = "bybit_linear"
+symbol = "SOLUSDT"
+base = "SOL"
+quote = "USDT"
+settlement_currency = "USDT"
+kind = "linear_perpetual"
+tick_size = 0.01
+lot_size = 0.1
+

@@ -1,7 +1,5 @@
-[strategy]
-name = "AlwaysLong"
+strategy_name = "AlwaysLong"
 
-[strategy.params]
-symbol = "SOLUSDT"
+[params]
+symbol = "bybit_linear:SOLUSDT"
 min_samples = 1
-

@@ -21,11 +21,14 @@
 
 `tesser-cli backtest run` / `batch` 支持追加 `--metric-data`：
 
+建议使用 exchange-specific 的 `Symbol`（例如 `bybit_linear:SOLUSDT`），并配套提供对应的 markets 文件（本仓库提供 `research/markets.sol.toml`），避免回测时出现 `unknown symbol: unspecified:SOLUSDT` 之类的告警。
+
 ```bash
 cargo run -p tesser-cli -- backtest run \
   --strategy-config research/strategies/metric_trend_filter_sol.toml \
   --data /path/to/SOLUSDT_candles.parquet \
   --metric-data /path/to/sol_priority_fees.parquet \
+  --markets-file research/markets.sol.toml \
   --fee-bps 2 --slippage-bps 2
 ```
 
@@ -101,7 +104,7 @@ python3 research/scripts/metric_csv_to_parquet.py \
 cargo run -p tesser-cli -- data normalize-metrics \
   --input /path/to/priority_fees.csv \
   --output /path/to/priority_fees.parquet \
-  --symbol SOLUSDT \
+  --symbol bybit_linear:SOLUSDT \
   --metric sol.priority_fees \
   --source blockworks \
   --lag-seconds 86400
@@ -156,7 +159,7 @@ python3 research/scripts/derive_stake_ratio.py \
 cargo run -p tesser-cli -- data normalize-metrics \
   --input /tmp/sol_stake_ratio.csv \
   --output /tmp/sol_stake_ratio.parquet \
-  --symbol SOLUSDT \
+  --symbol bybit_linear:SOLUSDT \
   --metric sol.stake_ratio \
   --source blockworks_derived \
   --lag-seconds 86400
@@ -182,7 +185,7 @@ python3 research/scripts/blockworks_fetch_metric.py --metric rev-native --projec
 cargo run -p tesser-cli -- data normalize-metrics \
   --input /tmp/sol_rev_native.csv \
   --output /tmp/sol_rev_total.parquet \
-  --symbol SOLUSDT \
+  --symbol bybit_linear:SOLUSDT \
   --metric sol.rev_total \
   --source blockworks \
   --lag-seconds 86400
